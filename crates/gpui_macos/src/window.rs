@@ -3391,20 +3391,30 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         let mut lock = window_state.lock();
 
         if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
-                crate::fast::composition::set_presents_with_transaction(&mut lock, true);
-                lock.stop_display_link();
-                drop(lock);
-                callback(RequestFrameOptions {
-                    signal_at,
-                    signal_source: FrameRequestSource::NativeCallback,
-                    ..Default::default()
-                });
+            // The synchronous frame only prevents tab flicker for windows in a
+            // native tab group. On any other window it stalls the first visible
+            // frame behind a full synchronous draw for no benefit.
+            let in_native_tab_group = unsafe {
+                let identifier: *mut AnyObject =
+                    msg_send![lock.native_window, tabbingIdentifier];
+                !identifier.is_null()
+            };
+            if in_native_tab_group {
+                if let Some(mut callback) = lock.request_frame_callback.take() {
+                    crate::fast::composition::set_presents_with_transaction(&mut lock, true);
+                    lock.stop_display_link();
+                    drop(lock);
+                    callback(RequestFrameOptions {
+                        signal_at,
+                        signal_source: FrameRequestSource::NativeCallback,
+                        ..Default::default()
+                    });
 
-                let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
-                crate::fast::composition::set_presents_with_transaction(&mut lock, false);
-                lock.start_display_link(&window_state);
+                    let mut lock = window_state.lock();
+                    lock.request_frame_callback = Some(callback);
+                    crate::fast::composition::set_presents_with_transaction(&mut lock, false);
+                    lock.start_display_link(&window_state);
+                }
             }
         } else {
             lock.activated_least_once = true;
