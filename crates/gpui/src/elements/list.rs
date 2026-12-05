@@ -68,9 +68,9 @@ pub(crate) struct StateInner {
     alignment: ListAlignment,
     overdraw: Pixels,
     reset: bool,
-    #[allow(clippy::type_complexity)]
     scroll_handler: Option<Box<dyn FnMut(&ListScrollEvent, &mut Window, &mut App)>>,
     scrollbar_drag_start_height: Option<Pixels>,
+    pub(crate) fast_item_height_hint: crate::fast::list_height_hint::ItemHeightHint,
     pub(crate) measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     pub(crate) follow_state: FollowState,
@@ -325,6 +325,7 @@ impl ListState {
             scroll_handler: None,
             reset: false,
             scrollbar_drag_start_height: None,
+            fast_item_height_hint: crate::fast::list_height_hint::ItemHeightHint::default(),
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
@@ -375,6 +376,7 @@ impl ListState {
     /// uniform height hint so the scrollbar thumb is correctly sized from the first
     /// frame even for off-screen items.
     pub fn reset_with_uniform_height(&self, element_count: usize, height: Pixels) {
+        crate::fast::list_height_hint::set(&mut self.0.borrow_mut(), height);
         self.reset(element_count);
         self.apply_uniform_item_height(height);
     }
@@ -386,6 +388,7 @@ impl ListState {
         };
         let mut state = self.0.borrow_mut();
         crate::fast::dependencies::StateVersion::bump(&state.version);
+        crate::fast::list_height_hint::set(&mut state, height);
         let new_items = state
             .items
             .iter()
@@ -522,7 +525,7 @@ impl ListState {
             focus_handles.into_iter().map(|focus_handle| {
                 spliced_count += 1;
                 ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: crate::fast::list_height_hint::size_hint(&state),
                     focus_handle,
                 }
             }),
@@ -1596,8 +1599,9 @@ impl Element for List {
                     let summary = state.items.summary();
                     let total_height = summary.height;
 
-                    window.request_measured_layout(
+                    window.request_keyed_measured_layout(
                         style,
+                        (max_element_width, total_height),
                         move |known_dimensions, available_space, _window, _cx| {
                             let width =
                                 known_dimensions
@@ -1664,7 +1668,7 @@ impl Element for List {
         {
             let new_items = SumTree::from_iter(
                 state.items.iter().map(|item| ListItem::Unmeasured {
-                    size_hint: None,
+                    size_hint: crate::fast::list_height_hint::size_hint(state),
                     focus_handle: item.focus_handle(),
                 }),
                 (),

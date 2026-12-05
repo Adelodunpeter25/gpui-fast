@@ -374,8 +374,7 @@ impl CosmicTextSystemState {
                         cached.clone()
                     } else {
                         let loaded = self.load_family(fallback_name, features, None)?;
-                        self.font_ids_by_family_cache
-                            .insert(fb_key.clone(), loaded.clone());
+                        self.font_ids_by_family_cache.insert(fb_key, loaded.clone());
                         loaded
                     };
                     let Some(&fb_id) = fb_ids.first() else {
@@ -533,6 +532,13 @@ impl CosmicTextSystemState {
             params.subpixel_variant.x as f32 / SUBPIXEL_VARIANTS_X as f32 / params.scale_factor,
             params.subpixel_variant.y as f32 / SUBPIXEL_VARIANTS_Y as f32 / params.scale_factor,
         );
+
+        if params.is_emoji // crate::fast::colr_v1 draws the COLRv1 emoji swash leaves blank
+            && let Some(image) =
+                crate::fast::colr_v1::for_params(&loaded_font.font, self.font_system.db(), params)
+        {
+            return Ok(image);
+        }
 
         let mut scaler = self
             .swash_scale_context

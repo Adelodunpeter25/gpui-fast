@@ -98,6 +98,19 @@ only hold the hooks that call into it.
    content mask within the viewport of the layer being painted, as hitboxes
    are clipped (`fast::layers::input::hitbox_mask`), and the content mask
    outside one. Only elements that call it are clipped.
+   A fifth exception is `ShapedLine::paint_transformed` (in
+   `fast::glyph_transform`): text set on a line and turned, such as a chart's
+   date labels standing on end under its axis. Upstream paints every glyph
+   untransformed, and an element cannot reach the sprites it paints, so
+   turned text cannot be drawn at all; the renderers already apply a sprite's
+   transformation, clipping included, as they do for an SVG's. The method has
+   the shape proposed upstream in zed-industries/zed#59413, which was closed
+   unmerged; drop ours if upstream ever adds it. It paints the line inside the
+   crate-private `Window::with_glyph_transformation`, so its glyphs are
+   rendered without subpixel antialiasing and are not culled by their place on
+   the line. Unlike zed#59413, emoji are painted untransformed: that needs a
+   transformation on every polychrome sprite (images too) and changes to the
+   polychrome shaders, which differ from upstream's here.
 6. **New files only inside `fast/`, or in our own crates** such as
    `crates/gpui_perf` (benchmarks, examples and the frame-measuring app) and
    `compat/` (the `gpui-pre-*` stand-ins GPUI Kit applications patch in).
@@ -198,7 +211,7 @@ unchanged, and a new entry needs as good a reason.
 - `crates/gpui/Cargo.toml` names this repository and sets `publish = false`.
 - Window composition, the API of
   [zed#62379](https://github.com/zed-industries/zed/pull/62379), which
-  upstream has not merged yet: native views drawn between a window's GPUI
+  upstream closed without merging: native views drawn between a window's GPUI
   content and its overlays. `gpui` exports `WindowComposition`,
   `WindowCompositionSurface`, `CompositionSurfaceId`,
   `CompositionSurfaceKind`, `PlatformSurfaceAttachment`,
@@ -212,8 +225,13 @@ unchanged, and a new entry needs as good a reason.
   `with_composition_surface`; `gpui_apple` exports `new_overlay_renderer`
 for `gpui_macos`, `WgpuRenderer` gains `new_sharing_atlas` and
 `replace_surface_sharing_context` for `gpui_linux`, and `Background` gains
-`is_opaque` so `gpui_linux` cuts only opaque content out of native surfaces. It all lives in `fast::composition`, so when
-  upstream merges its version, the sync replaces ours with it. Two things
+`is_opaque` so `gpui_linux` cuts only opaque content out of native surfaces. It all lives in `fast::composition`.
+  Upstream instead merged a different, macOS-only API,
+  [zed#67311](https://github.com/zed-industries/zed/pull/67311) `NativeView`
+  (primitives composited into the scene by the Metal renderer). The two
+  coexist: syncs keep upstream's `NativeView` as it is and keep
+  `fast::composition`, which covers macOS, Windows, X11 and Wayland and which
+  gpui-kit's webview and NSH depend on. Neither replaces the other. Two things
   behave differently from the pull request: a retained view drawn again from
   last frame keeps the surface switches it made, and `with_composition_surface`
   inside a scroll layer paints where the layer does. A window that composes

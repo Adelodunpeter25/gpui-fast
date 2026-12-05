@@ -34,16 +34,18 @@ use objc2::{
     sel,
 };
 use objc2_app_kit::{NSAutoresizingMaskOptions, NSEventType, NSViewLayerContentsRedrawPolicy};
-use objc2_foundation::{NSInteger, NSPoint, NSRect, NSSize};
+use objc2_foundation::{NSDefaultRunLoopMode, NSInteger, NSPoint, NSRect, NSSize, NSUInteger};
 use parking_lot::Mutex;
 
 #[path = "composition_capture.rs"]
 mod capture;
 
-use capture::{PointerCapture, PointerOwner, PointerPhase, PointerRoute, route_pointer_event};
+use capture::{
+    PointerCapture, PointerOwner, PointerPhase, PointerRoute, lost_releases, route_pointer_event,
+};
 
 use crate::{
-    MetalFrames, renderer,
+    renderer,
     window::{
         FrameSource, MacWindowState, WINDOW_STATE_IVAR, drop_window_state, get_window_state,
         handle_view_event,
@@ -82,9 +84,9 @@ pub(crate) struct MacComposition {
     input_forwarders: FxHashSet<usize>,
     event_result: gpui::DispatchEventResult,
     forwarding_scroll: bool,
-    /// The window's Metal display link, set aside while it holds native
-    /// views (see [`follow_native_views`]).
-    metal_frames: Option<Rc<MetalFrames>>,
+    /// The window's `CADisplayLink`, set aside while it holds native views
+    /// (see [`follow_native_views`]).
+    view_frames: Option<Rc<gpui_apple::display_link::DisplayLinkFrames>>,
     /// Whether the window's renderers present in the Core Animation
     /// transaction (see [`set_presents_with_transaction`]).
     presents_with_transaction: bool,
@@ -115,7 +117,7 @@ impl MacComposition {
             renderer_context,
             view_order: Vec::new(),
             native_views: Rc::new(Vec::new()),
-            metal_frames: None,
+            view_frames: None,
             presents_with_transaction: false,
             cursor_views: FxHashSet::default(),
             native_cursor: false,
@@ -224,31 +226,22 @@ fn ivar<'a>(object: &'a AnyObject, name: &CStr) -> &'a objc2::runtime::Ivar {
         .expect("composition instance variable")
 }
 
-/// Native pointer input runs GPUI capture before AppKit delivers it.
-/// No handlers are run from hitTest, and no process-wide event monitor is installed.
-pub(crate) unsafe fn register_window_input(decl: &mut ClassBuilder, superclass: &AnyClass) {
-    extern "C" fn window(this: &AnyObject, _: Sel, event: Id) {
-        send_window_event(this, event, class!(NSWindow));
-    }
-    extern "C" fn panel(this: &AnyObject, _: Sel, event: Id) {
-        send_window_event(this, event, class!(NSPanel));
-    }
-    unsafe {
-        decl.add_ivar::<Bool>(NATIVE_INPUT_IVAR);
-        if superclass == class!(NSPanel) {
-            decl.add_method(sel!(sendEvent:), panel as extern "C" fn(_, Sel, _));
-        } else {
-            decl.add_method(sel!(sendEvent:), window as extern "C" fn(_, Sel, _));
-        }
-    }
+/// An inactive window takes the regular NativeView/AppKit event path without
+/// locking its state. Both integrations share the window's sendEvent: method.
+pub(crate) fn register_window_input(decl: &mut ClassBuilder) {
+    decl.add_ivar::<Bool>(NATIVE_INPUT_IVAR);
 }
 
-fn send_window_event(this: &AnyObject, event: Id, superclass: &AnyClass) {
+/// Returns true only when composition delivered or consumed the event.
+pub(crate) fn send_event(
+    this: &AnyObject,
+    event: Id,
+    superclass: &AnyClass,
+    state: &Rc<Mutex<MacWindowState>>,
+    clicked_native_view: Option<gpui::NativeViewId>,
+) -> bool {
     if !unsafe { *ivar(this, NATIVE_INPUT_IVAR).load::<Bool>(this) }.as_bool() {
-        unsafe {
-            let _: () = msg_send![super(this, superclass), sendEvent: event];
-        }
-        return;
+        return false;
     }
     let kind: NSEventType = unsafe { msg_send![event, type] };
     let observe = matches!(
@@ -269,29 +262,40 @@ fn send_window_event(this: &AnyObject, event: Id, superclass: &AnyClass) {
     );
     let pointer = observe || wheel || dragged || kind == NSEventType::MouseMoved;
     if !pointer {
-        unsafe {
-            let _: () = msg_send![super(this, superclass), sendEvent: event];
-        }
-        return;
+        return false;
     }
-    let button = if observe {
-        let number: NSInteger = unsafe { msg_send![event, buttonNumber] };
-        1u64.checked_shl(number as u32).unwrap_or(0)
+    let number: NSInteger = if observe || dragged {
+        unsafe { msg_send![event, buttonNumber] }
     } else {
         0
     };
+    let button = 1u64.checked_shl(number as u32).unwrap_or(0);
     let up = matches!(
         kind,
         NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp
     );
-    let state = unsafe { get_window_state(this) };
+    if observe && !up {
+        release_lost_presses(state, event);
+    }
     let (root, native_views, captured, has_forwarders, follows_cursor) = {
-        let mut state = state.lock();
+        // AppKit can re-enter event delivery during a window state update.
+        let Some(mut state) = state.try_lock() else {
+            return false;
+        };
         if observe && !up {
             state
                 .fast_composition
                 .pointer_capture
                 .reconcile_down(button);
+        }
+        // The AppKit view owns the continuation of its press, also when a
+        // drag crosses a composition surface. A held GPUI chord retains new
+        // downs over a view until its last button goes up.
+        if ((up || dragged) && state.native_view_tracks_button(number))
+            || (clicked_native_view.is_some()
+                && state.fast_composition.pointer_capture.owner() != Some(PointerOwner::Gpui))
+        {
+            return false;
         }
         let composition = &state.fast_composition;
         (
@@ -307,13 +311,10 @@ fn send_window_event(this: &AnyObject, event: Id, superclass: &AnyClass) {
     let under = (follows_cursor && (kind == NSEventType::MouseMoved || up))
         .then(|| unsafe { native_under(root.as_ptr(), event, &native_views) });
     if let Some(native) = under {
-        follow_native_cursor(&state, native);
+        follow_native_cursor(state, native);
     }
     if kind == NSEventType::MouseMoved && !has_forwarders {
-        unsafe {
-            let _: () = msg_send![super(this, superclass), sendEvent: event];
-        }
-        return;
+        return false;
     }
     // A press on the window's own chrome (the resize border, the titlebar
     // buttons) belongs to AppKit, as in a window without composition.
@@ -325,10 +326,7 @@ fn send_window_event(this: &AnyObject, event: Id, superclass: &AnyClass) {
     // that does reach `sendEvent:` still takes the path below, which clears
     // the owner.
     if observe && !up && unsafe { hits_window_chrome(this, root.as_ptr(), event) } {
-        unsafe {
-            let _: () = msg_send![super(this, superclass), sendEvent: event];
-        }
-        return;
+        return false;
     }
     if up {
         let mut state = state.lock();
@@ -359,7 +357,7 @@ fn send_window_event(this: &AnyObject, event: Id, superclass: &AnyClass) {
         || handle_view_event(unsafe { root.as_ref() }, sel!(sendEvent:), event),
         || under.unwrap_or_else(|| unsafe { native_under(root.as_ptr(), event, &native_views) }),
     ) {
-        PointerRoute::Delivered => return,
+        PointerRoute::Delivered => return true,
         PointerRoute::AppKit(native) => native,
     };
     let forward =
@@ -403,7 +401,7 @@ fn send_window_event(this: &AnyObject, event: Id, superclass: &AnyClass) {
                 let mut state = state.lock();
                 state.fast_composition.pointer_capture.press(button, None);
             }
-            return;
+            return true;
         }
     }
     if native.is_none() {
@@ -414,10 +412,7 @@ fn send_window_event(this: &AnyObject, event: Id, superclass: &AnyClass) {
                 .pointer_capture
                 .press(button, None);
         }
-        unsafe {
-            let _: () = msg_send![super(this, superclass), sendEvent: event];
-        }
-        return;
+        return false;
     }
     let previous = {
         let mut state = state.lock();
@@ -432,6 +427,98 @@ fn send_window_event(this: &AnyObject, event: Id, superclass: &AnyClass) {
         let _: () = msg_send![super(this, superclass), sendEvent: event];
     }
     state.lock().fast_composition.native_event = previous;
+    true
+}
+
+/// Ends the presses whose release a native view consumed. Releases the macOS pointer owner
+/// and sends GPUI the missing mouse-up, so the pointer capture in GPUI clears as well.
+/// Runs before the next press, when a lost release first becomes visible.
+fn release_lost_presses(state: &Rc<Mutex<MacWindowState>>, current: Id) {
+    let Some(tracked) = state
+        .try_lock()
+        .map(|state| state.fast_composition.pointer_capture.buttons())
+    else {
+        return;
+    };
+    if tracked == 0 {
+        return;
+    }
+    let held: NSUInteger = unsafe { msg_send![class!(NSEvent), pressedMouseButtons] };
+    // Only a released button needs the queue check, which can run the run loop.
+    let released = lost_releases(tracked, held as u64, 0);
+    if released == 0 {
+        return;
+    }
+    let lost = lost_releases(released, 0, queued_release_buttons(released));
+    for number in 0..3u32 {
+        let bit = 1u64 << number;
+        if lost & bit == 0 {
+            continue;
+        }
+        let Some(root) = state.try_lock().map(|mut state| {
+            state.fast_composition.pointer_capture.release(bit);
+            state.native_view.as_ptr()
+        }) else {
+            return;
+        };
+        let up_type = match number {
+            0 => NSEventType::LeftMouseUp,
+            1 => NSEventType::RightMouseUp,
+            _ => NSEventType::OtherMouseUp,
+        };
+        unsafe {
+            let location: NSPoint = msg_send![current, locationInWindow];
+            let timestamp: f64 = msg_send![current, timestamp];
+            let window_number: NSInteger = msg_send![current, windowNumber];
+            let event_number: NSInteger = msg_send![current, eventNumber];
+            let up: Id = msg_send![
+                class!(NSEvent),
+                mouseEventWithType: up_type,
+                location: location,
+                // Without control, GPUI does not read a left release as a right one.
+                modifierFlags: 0 as NSUInteger,
+                timestamp: timestamp,
+                windowNumber: window_number,
+                context: NIL,
+                eventNumber: event_number,
+                clickCount: 1 as NSInteger,
+                pressure: 0.0f32
+            ];
+            if !up.is_null() {
+                handle_view_event(&*root, sel!(sendEvent:), up);
+            }
+        }
+    }
+}
+
+/// The `buttons` that have a release waiting in the event queue.
+fn queued_release_buttons(buttons: u64) -> u64 {
+    let app: Id = unsafe { msg_send![class!(NSApplication), sharedApplication] };
+    let mut queued = 0;
+    for (number, kind) in [
+        (0u32, NSEventType::LeftMouseUp),
+        (1, NSEventType::RightMouseUp),
+        (2, NSEventType::OtherMouseUp),
+    ] {
+        let bit = 1u64 << number;
+        if buttons & bit == 0 {
+            continue;
+        }
+        let mask: NSUInteger = 1 << kind.0;
+        let pending: Id = unsafe {
+            msg_send![
+                app,
+                nextEventMatchingMask: mask,
+                untilDate: NIL,
+                inMode: NSDefaultRunLoopMode,
+                dequeue: Bool::NO
+            ]
+        };
+        if !pending.is_null() {
+            queued |= bit;
+        }
+    }
+    queued
 }
 
 /// Whether AppKit hit-tests `event` outside the window's view `root`: to the
@@ -727,6 +814,14 @@ extern "C" fn dealloc_overlay_view(this: &AnyObject, _: Sel) {
 /// scene with that surface's renderer, or the whole scene on the window's
 /// view until the window composes.
 pub(crate) fn draw_composed(window_state: &Rc<Mutex<MacWindowState>>, scene: ComposedScene<'_>) {
+    // As upstream's `draw` does: the view link keeps ticking after a present.
+    let view_frames = match &window_state.lock().frame_source {
+        FrameSource::View(view_frames) => Some(view_frames.clone()),
+        FrameSource::DisplayLink(_) => None,
+    };
+    if let Some(view_frames) = view_frames {
+        view_frames.did_present();
+    }
     draw_surfaces(window_state, scene);
     // After the overlays' input regions are written: a GPUI overlay opened
     // under a still pointer takes the cursor back from the view below.
@@ -1095,14 +1190,12 @@ unsafe fn create_gpui_surface(
     })
 }
 
-/// Paces the window's frames to fit its native views. A `CAMetalDisplayLink`
-/// presents each drawable a refresh after the Core Animation transaction
-/// that moves the window's native views, so they would lead the GPUI content
-/// around them by a frame while it scrolls. While the window holds native
-/// views it draws from the `CVDisplayLink` instead, presenting in that
-/// transaction (see [`present_for_native_views`]), and gets its Metal link
-/// back once they are gone. The switch waits for the frame being drawn to
-/// end: a Metal link attached during a frame would skip that frame.
+/// Paces the window's frames to fit its native views. While the window
+/// holds native views it draws from the `CVDisplayLink`, presenting in the
+/// Core Animation transaction that moves them (see
+/// [`present_for_native_views`]), so they don't lead the GPUI content around
+/// them by a frame while it scrolls; it gets its `CADisplayLink` back once
+/// they are gone. The switch waits for the frame being drawn to end.
 fn follow_native_views(state: &MacWindowState, window_state: &Rc<Mutex<MacWindowState>>) {
     if !needs_other_frame_source(state) {
         return;
@@ -1112,7 +1205,7 @@ fn follow_native_views(state: &MacWindowState, window_state: &Rc<Mutex<MacWindow
         .foreground_executor
         .spawn(async move {
             if let Some(window_state) = window_state.upgrade() {
-                switch_frame_source(&mut window_state.lock(), &window_state);
+                switch_frame_source(&mut window_state.lock());
             }
         })
         .detach();
@@ -1121,35 +1214,32 @@ fn follow_native_views(state: &MacWindowState, window_state: &Rc<Mutex<MacWindow
 fn needs_other_frame_source(state: &MacWindowState) -> bool {
     let native = !state.fast_composition.native_views.is_empty();
     match &state.frame_source {
-        FrameSource::Metal(_) => native,
-        FrameSource::DisplayLink(_) => !native && state.fast_composition.metal_frames.is_some(),
+        FrameSource::View(_) => native,
+        FrameSource::DisplayLink(_) => !native && state.fast_composition.view_frames.is_some(),
     }
 }
 
-fn switch_frame_source(state: &mut MacWindowState, window_state: &Rc<Mutex<MacWindowState>>) {
+fn switch_frame_source(state: &mut MacWindowState) {
     if !needs_other_frame_source(state) {
         return;
     }
     let frame_source = match &state.frame_source {
-        FrameSource::Metal(metal_frames) => {
-            // Detached rather than paused, as `stop_display_link` does, so
-            // that the renderer takes the layer's own drawables again.
-            metal_frames.replace(None);
-            state.renderer.set_display_link_attached(false);
-            state.fast_composition.metal_frames = Some(metal_frames.clone());
+        FrameSource::View(view_frames) => {
+            view_frames.stop();
+            state.fast_composition.view_frames = Some(view_frames.clone());
             FrameSource::DisplayLink(None)
         }
         FrameSource::DisplayLink(_) => {
-            let Some(metal_frames) = state.fast_composition.metal_frames.take() else {
+            let Some(view_frames) = state.fast_composition.view_frames.take() else {
                 return;
             };
             set_presents_with_transaction(state, false);
-            FrameSource::Metal(metal_frames)
+            FrameSource::View(view_frames)
         }
     };
     // Replacing a `CVDisplayLink` source drops it, which leaves the registry.
     state.frame_source = frame_source;
-    state.start_display_link(window_state);
+    state.start_display_link();
 }
 
 /// Before a frame drawn from the `CVDisplayLink`: while the window holds
