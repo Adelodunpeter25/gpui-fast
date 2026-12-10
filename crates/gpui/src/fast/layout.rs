@@ -983,12 +983,12 @@ impl TaffyLayoutEngine {
         cx: &mut App,
     ) {
         let scale_factor = window.scale_factor();
-        let bounds = self.layout_bounds(id, scale_factor);
-        let origin = self
-            .absolute_outer_origins
+        self.layout_bounds(id, scale_factor);
+        let absolute = self
+            .absolute_layouts
             .get(&id)
             .copied()
-            .expect("layout_bounds caches the absolute origin");
+            .expect("layout_bounds caches the absolute layout");
         let requested = self.taffy.style(id.into()).expect(EXPECT_MESSAGE).clone();
         let given = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
         let mut held = requested.clone();
@@ -1010,8 +1010,7 @@ impl TaffyLayoutEngine {
         let stack = &mut self.layout_bounds_scratch_space;
         stack.push(id);
         while let Some(id) = stack.pop() {
-            self.absolute_layout_bounds.remove(&id);
-            self.absolute_outer_origins.remove(&id);
+            self.absolute_layouts.remove(&id);
             stack.extend(
                 self.taffy
                     .children(id.into())
@@ -1020,8 +1019,7 @@ impl TaffyLayoutEngine {
                     .map(LayoutId::from),
             );
         }
-        self.absolute_outer_origins.insert(id, origin);
-        self.absolute_layout_bounds.insert(id, bounds);
+        self.absolute_layouts.insert(id, absolute);
     }
 }
 

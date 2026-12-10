@@ -45,9 +45,7 @@ pub(crate) struct NodeContext {
 pub struct TaffyLayoutEngine {
     pub(crate) taffy: TaffyTree<NodeContext>,
     pub(crate) retention: crate::fast::layout::LayoutRetention,
-    pub(crate) absolute_layout_bounds: crate::fast::layout_bounds::LayoutIdMap<Bounds<Pixels>>,
-    /// Unrounded absolute border-box top-left per-node coordinate in device pixels.
-    pub(crate) absolute_outer_origins: crate::fast::layout_bounds::LayoutIdMap<Point<f32>>,
+    pub(crate) absolute_layouts: crate::fast::layout_bounds::LayoutIdMap<AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     pub(crate) layout_bounds_scratch_space: Vec<LayoutId>,
 }
@@ -61,8 +59,7 @@ impl TaffyLayoutEngine {
         TaffyLayoutEngine {
             taffy,
             retention: crate::fast::layout::LayoutRetention::default(),
-            absolute_layout_bounds: crate::fast::layout_bounds::LayoutIdMap::default(),
-            absolute_outer_origins: crate::fast::layout_bounds::LayoutIdMap::default(),
+            absolute_layouts: crate::fast::layout_bounds::LayoutIdMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
         }
@@ -70,8 +67,7 @@ impl TaffyLayoutEngine {
 
     pub fn clear(&mut self) {
         crate::fast::layout::release_unclaimed_nodes(self);
-        self.absolute_layout_bounds.clear();
-        self.absolute_outer_origins.clear();
+        self.absolute_layouts.clear();
         self.computed_layouts.clear();
     }
 
@@ -230,8 +226,7 @@ impl TaffyLayoutEngine {
             let stack = &mut self.layout_bounds_scratch_space;
             stack.push(id);
             while let Some(id) = stack.pop() {
-                self.absolute_layout_bounds.remove(&id);
-                self.absolute_outer_origins.remove(&id);
+                self.absolute_layouts.remove(&id);
                 stack.extend(
                     self.taffy
                         .children(id.into())
@@ -390,40 +385,47 @@ impl TaffyLayoutEngine {
     // 1dp residual into descendants.
 
     pub fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
-        if let Some(layout) = self.absolute_layout_bounds.get(&id).cloned() {
-            return layout;
+        self.absolute_layout(id, scale_factor).bounds
+    }
+
+    fn absolute_layout(&mut self, id: LayoutId, scale_factor: f32) -> AbsoluteLayout {
+        if let Some(layout) = self.absolute_layouts.get(&id) {
+            return *layout;
         }
 
         let layout = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE);
-        let layout_location = layout.location;
-        let layout_size = layout.size;
-        let parent = self.taffy.parent(id.0);
-
-        let absolute_outer_origin = match parent {
+        let layout_location = Point::from(layout.location);
+        let layout_size = Size::from(layout.size);
+        let outer_origin = match self.taffy.parent(id.0) {
             Some(parent_id) => {
-                let parent_id = LayoutId::from(parent_id);
-                self.layout_bounds(parent_id, scale_factor);
-                let parent_origin = *self
-                    .absolute_outer_origins
-                    .get(&parent_id)
-                    .expect("parent absolute outer origin should be cached");
-                parent_origin + Point::from(layout_location)
+                self.absolute_layout(parent_id.into(), scale_factor)
+                    .outer_origin
+                    + layout_location
             }
-            None => Point::from(layout_location),
+            None => layout_location,
         };
-        self.absolute_outer_origins
-            .insert(id, absolute_outer_origin);
 
-        let absolute_far = absolute_outer_origin + Point::from(Size::from(layout_size));
+        let outer_far = outer_origin + Point::from(layout_size);
         let snapped_bounds = Bounds::from_corners(
-            absolute_outer_origin.map(round_half_toward_zero),
-            absolute_far.map(round_half_toward_zero),
+            outer_origin.map(round_half_toward_zero),
+            outer_far.map(round_half_toward_zero),
         );
-
-        let bounds = (snapped_bounds / scale_factor).map(Pixels);
-        self.absolute_layout_bounds.insert(id, bounds);
-        bounds
+        let layout = AbsoluteLayout {
+            bounds: (snapped_bounds / scale_factor).map(Pixels),
+            outer_origin,
+        };
+        self.absolute_layouts.insert(id, layout);
+        layout
     }
+}
+
+/// Where a node ended up in window coordinates, computed from its ancestors' layouts.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct AbsoluteLayout {
+    /// Pixel-snapped bounds in logical pixels.
+    pub(crate) bounds: Bounds<Pixels>,
+    /// Unrounded border-box top-left in device pixels, which children are placed from.
+    pub(crate) outer_origin: Point<f32>,
 }
 
 /// A unique identifier for a layout node, generated when requesting a layout from Taffy
