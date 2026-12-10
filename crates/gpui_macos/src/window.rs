@@ -672,7 +672,7 @@ pub(crate) struct MacWindowState {
     cursor_visible: Arc<AtomicBool>,
     pub(crate) frame_source: FrameSource,
     pub(crate) renderer: renderer::Renderer,
-    request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    pub(crate) request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     pub(crate) event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
@@ -3602,30 +3602,20 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
         let mut lock = window_state.lock();
 
         if lock.activated_least_once {
-            // The synchronous frame only prevents tab flicker for windows in a
-            // native tab group. On any other window it stalls the first visible
-            // frame behind a full synchronous draw for no benefit.
-            let in_native_tab_group = unsafe {
-                let identifier: *mut AnyObject =
-                    msg_send![lock.native_window, tabbingIdentifier];
-                !identifier.is_null()
-            };
-            if in_native_tab_group {
-                if let Some(mut callback) = lock.request_frame_callback.take() {
-                    crate::fast::composition::set_presents_with_transaction(&mut lock, true);
-                    lock.stop_display_link();
-                    drop(lock);
-                    callback(RequestFrameOptions {
-                        signal_at,
-                        signal_source: FrameRequestSource::NativeCallback,
-                        ..Default::default()
-                    });
+            if let Some(mut callback) = crate::fast::activation::sync_frame(&mut lock) {
+                crate::fast::composition::set_presents_with_transaction(&mut lock, true);
+                lock.stop_display_link();
+                drop(lock);
+                callback(RequestFrameOptions {
+                    signal_at,
+                    signal_source: FrameRequestSource::NativeCallback,
+                    ..Default::default()
+                });
 
-                    let mut lock = window_state.lock();
-                    lock.request_frame_callback = Some(callback);
-                    crate::fast::composition::set_presents_with_transaction(&mut lock, false);
-                    lock.start_display_link();
-                }
+                let mut lock = window_state.lock();
+                lock.request_frame_callback = Some(callback);
+                crate::fast::composition::set_presents_with_transaction(&mut lock, false);
+                lock.start_display_link();
             }
         } else {
             lock.activated_least_once = true;
