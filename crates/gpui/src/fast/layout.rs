@@ -584,10 +584,15 @@ impl TaffyLayoutEngine {
     /// layout is computed again whether it changed them. See
     /// [`Self::layouts_unchanged`].
     pub(crate) fn retained_layouts(&self, keys: &[u64]) -> Vec<(LayoutId, taffy::Layout)> {
-        keys.iter()
-            .filter_map(|key| self.retention.retained.get(key))
-            .filter_map(|node| Some((node.id, *self.taffy.layout(node.id.into()).ok()?)))
-            .collect()
+        let mut layouts = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(node) = self.retention.retained.get(key)
+                && let Ok(layout) = self.taffy.layout(node.id.into())
+            {
+                layouts.push((node.id, *layout));
+            }
+        }
+        layouts
     }
 
     /// Whether computing layout at `root` reaches `id`. Element ancestry
@@ -983,12 +988,12 @@ impl TaffyLayoutEngine {
         cx: &mut App,
     ) {
         let scale_factor = window.scale_factor();
-        self.layout_bounds(id, scale_factor);
-        let absolute = self
-            .absolute_layouts
+        let bounds = self.layout_bounds(id, scale_factor);
+        let origin = self
+            .absolute_outer_origins
             .get(&id)
             .copied()
-            .expect("layout_bounds caches the absolute layout");
+            .expect("layout_bounds caches the absolute origin");
         let requested = self.taffy.style(id.into()).expect(EXPECT_MESSAGE).clone();
         let given = self.taffy.layout(id.into()).expect(EXPECT_MESSAGE).size;
         let mut held = requested.clone();
@@ -1010,7 +1015,8 @@ impl TaffyLayoutEngine {
         let stack = &mut self.layout_bounds_scratch_space;
         stack.push(id);
         while let Some(id) = stack.pop() {
-            self.absolute_layouts.remove(&id);
+            self.absolute_layout_bounds.remove(&id);
+            self.absolute_outer_origins.remove(&id);
             stack.extend(
                 self.taffy
                     .children(id.into())
@@ -1019,7 +1025,8 @@ impl TaffyLayoutEngine {
                     .map(LayoutId::from),
             );
         }
-        self.absolute_layouts.insert(id, absolute);
+        self.absolute_outer_origins.insert(id, origin);
+        self.absolute_layout_bounds.insert(id, bounds);
     }
 }
 
