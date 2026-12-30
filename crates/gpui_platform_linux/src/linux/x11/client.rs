@@ -214,7 +214,7 @@ pub(crate) struct X11ClientState {
     pub(crate) keyboard_focused_window: Option<xproto::Window>,
     pub(crate) xkb: xkbc::State,
     keyboard_layout: LinuxKeyboardLayout,
-    pub(crate) ximc: Option<X11rbClient<Rc<XCBConnection>>>,
+    pub(crate) ximc: Option<crate::fast::xim_text::XimClient>,
     pub(crate) xim_handler: Option<XimHandler>,
     pub(super) modifiers: Modifiers,
     pub(super) capslock: Capslock,
@@ -493,7 +493,8 @@ impl X11Connection {
 
         let xcb_connection = Rc::new(xcb_connection);
 
-        let ximc = X11rbClient::init(Rc::clone(&xcb_connection), x_root_index, None).ok();
+        let xim_connection = crate::fast::xim_text::XimConnection::new(&xcb_connection);
+        let ximc = X11rbClient::init(xim_connection, x_root_index, None).ok();
         let xim_handler = if ximc.is_some() {
             Some(XimHandler::new())
         } else {
@@ -1524,7 +1525,7 @@ impl X11Client {
                 // scale is in FP16.16 format: divide by 65536 to get the float value
                 let new_absolute_scale = event.scale as f32 / 65536.0;
                 let previous_scale = state.pinch_scale;
-                let zoom_delta = new_absolute_scale - previous_scale;
+                let zoom_delta = crate::fast::pinch::delta(previous_scale, new_absolute_scale);
                 state.pinch_scale = new_absolute_scale;
                 drop(state);
                 window.handle_input(PlatformInput::Pinch(gpui::PinchEvent {
@@ -1981,7 +1982,7 @@ impl X11ClientState {
         self.ximc.is_some() && self.xim_handler.is_some()
     }
 
-    fn take_xim(&mut self) -> Option<(X11rbClient<Rc<XCBConnection>>, XimHandler)> {
+    fn take_xim(&mut self) -> Option<(crate::fast::xim_text::XimClient, XimHandler)> {
         let ximc = self
             .ximc
             .take()
@@ -1996,7 +1997,7 @@ impl X11ClientState {
         }
     }
 
-    fn restore_xim(&mut self, ximc: X11rbClient<Rc<XCBConnection>>, xim_handler: XimHandler) {
+    fn restore_xim(&mut self, ximc: crate::fast::xim_text::XimClient, xim_handler: XimHandler) {
         self.ximc = Some(ximc);
         self.xim_handler = Some(xim_handler);
     }
